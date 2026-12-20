@@ -1,0 +1,80 @@
+name: Release ZapretGUI
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      PYTHON_EMBED_VERSION: "3.13.1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Check tag matches APP_VERSION and embed repo
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $line = Select-String -Path 'zapretgui/version.py' -Pattern '^APP_VERSION\s*=\s*"([^"]+)"'
+          if (-not $line) { throw 'APP_VERSION not found in zapretgui/version.py' }
+          $version = $line.Matches[0].Groups[1].Value
+          $tag = '${{ github.ref_name }}'
+          if ("v$version" -ne $tag) {
+            throw "Tag $tag does not match APP_VERSION v$version; bump zapretgui/version.py first"
+          }
+          $vf = 'zapretgui/version.py'
+          $txt = Get-Content $vf -Raw -Encoding UTF8
+          $repo = $env:GITHUB_REPOSITORY
+          $txt = $txt -replace 'APP_REPO = "(?:OWNER|Cha3er)/ZapretGUI"', "APP_REPO = `"$repo`""
+          Set-Content $vf $txt -Encoding UTF8 -NoNewline
+          Write-Host "Building ZapretGUI $version for $repo"
+
+      - name: Assemble portable package (source + embedded Python + PySide6)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = Join-Path $env:RUNNER_TEMP 'package\ZapretGUI'
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+
+          # Application sources (without local downloads / build artifacts)
+          robocopy . $pkg /E /XD .git .github zapret dist build __pycache__ .venv release /XF *.pyc | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
+
+          # Embedded CPython runtime, no Python installation needed on user PCs.
+          # curl.exe is used instead of Invoke-WebRequest (faster and more reliable on CI).
+          $embedZip = Join-Path $env:RUNNER_TEMP 'python-embed.zip'
+          $embedUrl = "https://www.python.org/ftp/python/$env:PYTHON_EMBED_VERSION/python-$env:PYTHON_EMBED_VERSION-embed-amd64.zip"
+          curl.exe -fsSL --retry 3 --max-time 180 -o $embedZip $embedUrl
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download embedded Python from $embedUrl" }
+          $runtime = Join-Path $pkg 'runtime'
+          Expand-Archive -Path $embedZip -DestinationPath $runtime -Force
+
+          $minor = ($env:PYTHON_EMBED_VERSION -split '\.')[0..1] -join ''
+          $pth = Join-Path $runtime "python$minor._pth"
+          if (-not (Test-Path $pth)) { throw "Missing $pth in embedded Python archive" }
+          Set-Content -Path $pth -Value @("python$minor.zip", ".", "Lib\site-packages", "import site") -Encoding ASCII
+
+          $site = Join-Path $runtime 'Lib\site-packages'
+          New-Item -ItemType Directory -Force $site | Out-Null
+          python -m pip install --disable-pip-version-check --no-warn-script-location --target $site "PySide6-Essentials"
+          if ($LASTEXITCODE -ne 0) { throw "pip install PySide6-Essentials failed" }
+
+          $tag = '${{ github.ref_name }}'
+          $zip = Join-Path $env:GITHUB_WORKSPACE "ZapretGUI-$tag-portable.zip"
+          Compress-Archive -Path $pkg -DestinationPath $zip -CompressionLevel Optimal -Force
+          Write-Host "Created $zip ($([math]::Round((Get-Item $zip).Length / 1MB, 1)) MB)"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ZapretGUI-${{ github.ref_name }}-portable.zip
+          generate_release_notes: true

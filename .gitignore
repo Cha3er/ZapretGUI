@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+__zapretgui_harness.bat
+# Bundled Zapret (auto-downloaded at runtime, not part of the app repo)
+zapret/
+.zapret_*
+# Release portable package artifacts
+runtime/
+release/
+*.zip
+
